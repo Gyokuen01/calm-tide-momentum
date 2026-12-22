@@ -1,19 +1,22 @@
 """Calm Tide Momentum: live paper-trading bot for predicted-crypto-race-01.
 
-Strategy in one paragraph: for BTC, ETH and SOL, compare a 3-hour EMA with a
-12-hour EMA on 15-minute Coinbase closes. Fast above slow means hold a long
-perpetual position worth 10% of equity; fast below slow means hold the same
-size short. Gross exposure therefore never exceeds 30% of the 100k paper
-account, which keeps the gamma=10 MPPM variance penalty small while still
-letting a real trend move the score. Entries are staged in three tranches
-thirty minutes apart to soften timing risk, positions are flattened shortly
-before the deadline, and a hard equity floor flattens everything and halts
-the bot if the race goes badly wrong.
+The venue lists spot crypto only (no perpetuals), so the bot trades five
+liquid spot pairs -- BTC, ETH, SOL, LINK and AVAX -- on predicted.gg.
+For each pair it compares a 3-hour EMA with a 12-hour EMA on 15-minute
+Coinbase closes. Fast above slow targets a long position worth 4% of
+equity; fast below slow targets the same size short, and if the venue
+refuses to open a spot short the pair simply sits in cash instead.
+Gross exposure never exceeds 20% of the 100k paper account, which keeps
+the gamma=10 MPPM variance penalty small while a real trend can still
+move the score well past the cash-par floor.
 
-Every order is tagged mf1.<commit8>.<n> for repo-to-tape attribution. The
-API key comes from the environment and is never written to disk or logs.
-State (order counter, tranche progress, halt flag) lives in a JSON file so
-a restart resumes instead of double-trading.
+Entries are staged in three tranches thirty minutes apart, single orders
+are chunked to at most 1200 USD notional (the venue caps order size
+against book volume), an equity floor flattens everything and halts the
+bot, and positions are flattened 25 minutes before the deadline. Every
+order is tagged mf1.<commit8>.<n>. The API key comes from the
+environment and is never written to disk or logs; state lives in a JSON
+file so a restart resumes instead of double-trading.
 
 Environment:
   CT_API_KEY        predicted.gg agent key (required unless DRY_RUN=1)
@@ -21,7 +24,7 @@ Environment:
   PREDICTED_API_URL API base, default https://api.predicted.gg
   STATE_PATH        state JSON path, default ./calm-tide-state.json
   POLL_SEC          seconds between ticks, default 1800
-  WEIGHT            per-symbol target weight, default 0.10
+  WEIGHT            per-symbol target weight, default 0.04
   DEADLINE_ISO      race end, default 2026-12-23T12:00:00Z
   DRY_RUN           1 = print decisions, place nothing
   ONCE              1 = single tick then exit
@@ -41,21 +44,24 @@ API_BASE = os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg").rstri
 COMMIT8 = os.environ.get("RACE_COMMIT8", "").strip().lower()
 STATE_PATH = os.environ.get("STATE_PATH", "./calm-tide-state.json")
 POLL_SEC = max(60, int(os.environ.get("POLL_SEC", "1800")))
-WEIGHT = float(os.environ.get("WEIGHT", "0.10"))
+WEIGHT = float(os.environ.get("WEIGHT", "0.04"))
 DEADLINE_ISO = os.environ.get("DEADLINE_ISO", "2026-12-23T12:00:00Z")
 DRY_RUN = os.environ.get("DRY_RUN", "") == "1"
 ONCE = os.environ.get("ONCE", "") == "1"
 EQUITY_FLOOR = 99200.0
-MIN_TRADE_USD = 150.0
+MIN_TRADE_USD = 120.0
+MAX_ORDER_USD = 1200.0
 HYSTERESIS = 0.0005
 TRANCHES = 3
 FLATTEN_BEFORE_SEC = 25 * 60
 
-# spot symbol -> (perp symbol on predicted.gg, coinbase product)
+# base asset -> (predicted.gg spot symbol, coinbase product)
 UNIVERSE = {
-    "BTC": ("BTC-PERP.HYPERLIQUID", "BTC-USD"),
-    "ETH": ("ETH-PERP.HYPERLIQUID", "ETH-USD"),
-    "SOL": ("SOL-PERP.HYPERLIQUID", "SOL-USD"),
+    "BTC": ("BTC-USD", "BTC-USD"),
+    "ETH": ("ETH-USD", "ETH-USD"),
+    "SOL": ("SOL-USD", "SOL-USD"),
+    "LINK": ("LINK-USD", "LINK-USD"),
+    "AVAX": ("AVAX-USD", "AVAX-USD"),
 }
 
 
@@ -83,11 +89,7 @@ def http_json(url, payload=None, api_key=None, timeout=25):
 
 
 def coinbase_closes(product):
-    url = (
-        "https://api.exchange.coinbase.com/products/"
-        + product
-        + "/candles?granularity=900"
-    )
+    url = "https://api.exchange.coinbase.com/products/" + product + "/candles?granularity=900"
     rows = http_json(url, timeout=20)
     rows = sorted(rows, key=lambda row: row[0])
     return [float(row[4]) for row in rows]
@@ -103,9 +105,7 @@ def ema_last(values, span):
 
 def signal_gap(closes):
     """Relative gap between the 3h and 12h EMAs; sign is the direction."""
-    fast = ema_last(closes, 12)
-    slow = ema_last(closes, 48)
-    return fast / slow - 1.0
+    return ema_last(closes, 12) / ema_last(closes, 48) - 1.0
 
 
 def target_direction(gap, current_direction):
@@ -114,8 +114,8 @@ def target_direction(gap, current_direction):
     if gap < -HYSTERESIS:
         return -1
     if current_direction == 0:
-        # Flat with a near-zero gap: still take the sign of the gap so the
-        # staged entry runs and the race activity gate is met honestly.
+        # Flat with a near-zero gap: take the sign anyway so the staged
+        # entry runs and the race activity gate is met honestly.
         return 1 if gap >= 0 else -1
     return current_direction
 
@@ -130,9 +130,9 @@ def load_state():
     state.setdefault("orders", 0)
     state.setdefault("halted", False)
     state.setdefault("flattened", False)
-    state.setdefault("perp_ok", True)
     state.setdefault("direction", {})
     state.setdefault("tranches", {})
+    state.setdefault("short_ok", {})
     return state
 
 
@@ -144,8 +144,7 @@ def save_state(state):
 
 
 def parse_deadline():
-    text = DEADLINE_ISO.replace("Z", "+00:00")
-    return datetime.fromisoformat(text)
+    return datetime.fromisoformat(DEADLINE_ISO.replace("Z", "+00:00"))
 
 
 def place_order(state, api_key, symbol, side, qty):
@@ -190,35 +189,43 @@ def fetch_account_and_positions(api_key):
     return equity, positions
 
 
-def trade_toward(state, api_key, base, perp_symbol, price, equity, held_qty, target_weight):
-    """Move one symbol toward its target weight; returns True if an order went out."""
-    target_value = target_weight * equity
-    held_value = held_qty * price
-    delta = target_value - held_value
+def trade_toward(state, api_key, base, symbol, price, equity, held_qty, target_weight):
+    """Move one pair toward its target weight in capped chunks.
+
+    Returns True when at least one order went out. A refused opening
+    short marks the pair long/flat-only for the rest of the race.
+    """
+    delta = target_weight * equity - held_qty * price
     closing = target_weight == 0.0 and held_qty != 0.0
     if abs(delta) < MIN_TRADE_USD and not closing:
         return False
     if abs(delta) < 25.0:
         return False
-    qty = abs(delta) / price
-    side = "buy" if delta > 0 else "sell"
-    symbol = perp_symbol if state["perp_ok"] else base + "-USD"
-    if not state["perp_ok"] and target_weight < 0:
-        # Spot fallback cannot short: a short signal simply means flat.
-        if held_qty <= 0:
-            return False
-        qty = held_qty
-        side = "sell"
-    try:
-        place_order(state, api_key, symbol, side, qty)
-    except RuntimeError as exc:
-        if state["perp_ok"] and symbol == perp_symbol:
-            log(f"perp order refused ({exc}); falling back to spot long/flat")
-            state["perp_ok"] = False
-            save_state(state)
-            return trade_toward(state, api_key, base, perp_symbol, price, equity, held_qty, target_weight)
-        raise
-    return True
+    if target_weight < 0 and held_qty >= 0 and state["short_ok"].get(base) is False:
+        return False
+    remaining = delta
+    traded = False
+    while abs(remaining) >= 25.0:
+        chunk = max(-MAX_ORDER_USD, min(MAX_ORDER_USD, remaining))
+        if abs(remaining) - abs(chunk) < MIN_TRADE_USD:
+            chunk = remaining
+        qty = abs(chunk) / price
+        side = "buy" if chunk > 0 else "sell"
+        try:
+            place_order(state, api_key, symbol, side, qty)
+        except RuntimeError as exc:
+            opening_short = target_weight < 0 and held_qty >= 0 and chunk < 0
+            if opening_short and state["short_ok"].get(base) is None:
+                log(f"{base} spot short refused ({exc}); pair is long/flat only")
+                state["short_ok"][base] = False
+                save_state(state)
+                return traded
+            raise
+        traded = True
+        remaining -= chunk
+        if abs(remaining) < MIN_TRADE_USD:
+            break
+    return traded
 
 
 def run_tick(state, api_key):
@@ -235,34 +242,26 @@ def run_tick(state, api_key):
         state["halted"] = True
         save_state(state)
 
-    for base, (perp_symbol, product) in UNIVERSE.items():
+    for base, (symbol, product) in UNIVERSE.items():
         closes = coinbase_closes(product)
         price = closes[-1]
         gap = signal_gap(closes)
-        held_qty = positions.get(perp_symbol, 0.0) + positions.get(base + "-USD", 0.0)
-        current_direction = 0
-        if held_qty > 0:
-            current_direction = 1
-        elif held_qty < 0:
-            current_direction = -1
+        held_qty = positions.get(symbol, 0.0)
+        current_direction = 1 if held_qty > 0 else (-1 if held_qty < 0 else 0)
         direction = target_direction(gap, current_direction)
-        previous = state["direction"].get(base, 0)
-        if direction != previous:
+        if direction != state["direction"].get(base, 0):
             state["tranches"][base] = 0
             state["direction"][base] = direction
-        log(f"{base} price={price:.2f} gap={gap:+.5f} dir={direction:+d} held={held_qty:.6f}")
+        log(f"{base} price={price:.4f} gap={gap:+.5f} dir={direction:+d} held={held_qty:.6f}")
 
         if must_flatten:
             target_weight = 0.0
         else:
-            done = state["tranches"].get(base, 0)
-            staged = min(done + 1, TRANCHES)
+            staged = min(state["tranches"].get(base, 0) + 1, TRANCHES)
             target_weight = direction * WEIGHT * staged / TRANCHES
             if abs(held_qty * price) >= abs(direction * WEIGHT * equity) * 0.92:
                 target_weight = direction * WEIGHT
-        traded = trade_toward(
-            state, api_key, base, perp_symbol, price, equity, held_qty, target_weight
-        )
+        traded = trade_toward(state, api_key, base, symbol, price, equity, held_qty, target_weight)
         if traded and not must_flatten:
             state["tranches"][base] = min(state["tranches"].get(base, 0) + 1, TRANCHES)
             save_state(state)

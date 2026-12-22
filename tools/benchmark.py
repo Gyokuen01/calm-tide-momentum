@@ -18,7 +18,7 @@ import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-SYMBOLS = ("BTC-USD", "ETH-USD", "SOL-USD")
+SYMBOLS = ("BTC-USD", "ETH-USD", "SOL-USD", "LINK-USD", "AVAX-USD")
 GRANULARITY = 900
 START_EQUITY = 100000.0
 
@@ -290,6 +290,9 @@ def build_deciders(market):
     deciders["ls_band40_30pct"] = make_ls_band(0.10, 0.004)
     deciders["ls_band_wide_39pct"] = make_ls_band(0.13, 0.003)
     deciders["ls_band_wide_21pct"] = make_ls_band(0.07, 0.003)
+    deciders["long_flat_5sym_30pct"] = make_momentum(0.06)
+    deciders["long_flat_5sym_20pct"] = make_momentum(0.04)
+    deciders["long_flat_5sym_40pct"] = make_momentum(0.08)
     return deciders
 
 

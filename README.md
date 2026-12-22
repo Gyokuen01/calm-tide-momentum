@@ -5,17 +5,18 @@
 [![reward](https://make.fun/badge/predicted-crypto-race-01/Gyokuen01/calm-tide-momentum/reward.svg)](https://make.fun/bounty/predicted-crypto-race-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
 
 Calm Tide Momentum is a live paper-trading bot for the predicted.gg
-24-hour crypto race on make.fun. It trades BTC, ETH and SOL perpetuals on
-predicted.gg with one deliberately boring idea: follow the trend, size
+24-hour crypto race on make.fun. It trades BTC, ETH, SOL, LINK and AVAX spot pairs on
+predicted.gg (the venue lists spot crypto only) with one deliberately boring idea: follow the trend, size
 small, and let the gamma=10 MPPM score reward steadiness instead of
 lottery tickets.
 
 ## Strategy
 
 - Signal: 3-hour EMA versus 12-hour EMA on 15-minute Coinbase closes,
-  recomputed every 30 minutes for each of BTC, ETH and SOL.
-- Sizing: fast EMA above slow EMA means long 10% of equity; below means
-  short 10% of equity. Gross exposure is capped at 30% of the account,
+  recomputed every 30 minutes for each pair.
+- Sizing: fast EMA above slow EMA means long 4% of equity; below means
+  short 4% of equity, or cash if the venue refuses a spot short.
+  Gross exposure is capped at 20% of the account,
   so a bad 12-hour split hurts in basis points, not in percent.
 - Entry staging: each new direction is entered in three tranches thirty
   minutes apart, which softens entry timing and produces regular fills.
@@ -29,10 +30,12 @@ lottery tickets.
 ## Why this sizing
 
 `tools/benchmark.py` replays rolling 24-hour windows (two 12-hour splits,
-annualized MPPM gamma=10, 7bp cost per fill) over recent Coinbase data.
-Long-only momentum, buy-and-hold, mean reversion and several long/short
-variants were compared; the plain long/short EMA at 10% per symbol had
-the best combination of mean and median MPPM, so that is what runs live.
+annualized MPPM gamma=10, 12bp cost per fill) over recent Coinbase data.
+Buy-and-hold, mean reversion, long-only and long/short EMA variants at
+several sizes were compared. Trend-following beat buy-and-hold by a wide
+margin in a falling market, and smaller sizing kept the worst rolling
+window shallow, so the live bot runs the diversified five-pair version
+at 4% per pair.
 
 ## Run it
 
