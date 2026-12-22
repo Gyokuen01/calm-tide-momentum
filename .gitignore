@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+calm-tide-state.json
+calm-tide-state.json.tmp
+.env
